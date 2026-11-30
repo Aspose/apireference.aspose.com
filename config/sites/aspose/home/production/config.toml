@@ -1,5 +1,8 @@
 baseURL = "https://reference.aspose.com"
 
+# Products built outside this repo (no llms.txt to link to).
+params.llmsSkipProducts = ["slides"]
+
 # Google Tag Manager settings
 [params.gtm]
 gtm_id = "GTM-NJMHSH"
@@ -7,3 +10,7 @@ gtm_id = "GTM-NJMHSH"
 [[deployment.targets]]
 name = "Production"
 URL = "s3://reference.aspose.com/?region=us-west-2"
+
+# Publish /llms.txt (api-theme llms output).
+[outputs]
+  home = ["html", "markdown", "llms"]
