@@ -10,3 +10,8 @@ baseURL = "https://reference2.aspose.com/words"
 [[deployment.targets]]
 name = "Stage"
 URL = "s3://reference2.aspose.com/?prefix=words/&region=us-west-2"
+
+# Staging-only pilot: publish /words/llms.txt (api-theme beta). Production uses theme main, which
+# has no "llms" output format yet, so it is deliberately not listed in _default.
+[outputs]
+  home = ["html", "markdown", "llms"]
