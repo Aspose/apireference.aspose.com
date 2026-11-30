@@ -8,3 +8,7 @@ gtm_id = "GTM-NJMHSH"
 name = "Production"
 URL = "s3://reference.aspose.com/?prefix=drawing/&region=us-west-2"
 
+
+# Publish /llms.txt (api-theme llms output).
+[outputs]
+  home = ["html", "markdown", "llms"]
