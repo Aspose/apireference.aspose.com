@@ -1,5 +1,8 @@
 baseURL = "https://reference2.aspose.com"
 
+# Staging only: the Slides family workflow is disabled there, so its llms.txt does not exist.
+params.llmsSkipProducts = ["slides"]
+
 [[deployment.targets]]
 name = "Stage"
 URL = "s3://reference2.aspose.com/?region=us-west-2"
