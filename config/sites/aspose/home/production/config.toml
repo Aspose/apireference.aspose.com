@@ -1,8 +1,5 @@
 baseURL = "https://reference.aspose.com"
 
-# Products built outside this repo (no llms.txt to link to).
-params.llmsSkipProducts = ["slides"]
-
 # Google Tag Manager settings
 [params.gtm]
 gtm_id = "GTM-NJMHSH"
