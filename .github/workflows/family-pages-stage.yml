@@ -1,0 +1,183 @@
+name: Family Pages Only (staging)
+
+# Rebuilds just the family landing pages (e.g. reference2.aspose.com/words/) on staging.
+# The platform folders are removed before the build, no sitemap or llms.txt content is generated,
+# and only the page and its assets are uploaded: platform pages, index.md, llms.txt, sitemaps and
+# robots.txt already on the server are left as they are. Nothing is ever deleted.
+#
+# Use it after a change to the family layout, family data or family _index.md. A change that also
+# affects platform pages still needs the product's full build.
+#
+# English only. Product names are the ones in build-<product>-english-stage-bunny.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      products:
+        description: "Products, space or comma separated (e.g. words cells pdf). Empty = every product that has a family page."
+        required: false
+        default: ""
+      theme_ref:
+        description: "api-theme branch"
+        required: false
+        default: beta
+
+run-name: "Family pages (staging)${{ inputs.products != '' && format(' / {0}', inputs.products) || '' }}"
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Checkout the family data list
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/api-theme
+          token: ${{ secrets.REPO_TOKEN }}
+          ref: ${{ inputs.theme_ref }}
+          fetch-depth: 1
+          sparse-checkout: data/family
+          path: theme
+
+      - name: Select the products
+        id: matrix
+        env:
+          PRODUCTS: ${{ inputs.products }}
+        run: |
+          WANTED=$(echo "$PRODUCTS" | tr ',' ' ' | xargs)
+          if [ -z "$WANTED" ]; then
+            WANTED=$(for f in theme/data/family/*.yaml; do basename "$f" .yaml; done | xargs)
+          fi
+          ITEMS=()
+          for p in $WANTED; do
+            # A misspelled or unready product must stop the run, not be silently left out.
+            [ -f "theme/data/family/$p.yaml" ] || { echo "::error::no family data for '$p'"; exit 1; }
+            caller=".github/workflows/build-$p-english-stage-bunny.yml"
+            [ -f "$caller" ] || { echo "::error::no English staging build for '$p'"; exit 1; }
+            repo=$(sed -n 's/^ *product_repo: *"\([^"]*\)".*/\1/p' "$caller")
+            [ -n "$repo" ] || { echo "::error::no product_repo in $caller"; exit 1; }
+            ITEMS+=("{\"product\":\"$p\",\"repo\":\"$repo\"}")
+          done
+          MATRIX="{\"include\":[$(IFS=,; echo "${ITEMS[*]}")]}"
+          echo "$MATRIX"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    name: ${{ matrix.product }}
+    env:
+      PRODUCT: ${{ matrix.product }}
+    steps:
+      - name: Checkout Hugo site
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Checkout theme
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/api-theme
+          token: ${{ secrets.REPO_TOKEN }}
+          ref: ${{ inputs.theme_ref }}
+          fetch-depth: 1
+          path: themes/api-theme
+
+      - name: Checkout product content (family page and static files)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          token: ${{ secrets.REPO_TOKEN }}
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /english/*
+            !/english/*/
+            /static/
+          path: content/sites/aspose/${{ matrix.product }}
+
+      - name: Setup Hugo
+        uses: peaceiris/actions-hugo@v3
+        with:
+          hugo-version: '0.119.0'
+          extended: true
+
+      - name: Cache node modules
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-${{ hashFiles('package.json') }}
+          restore-keys: ${{ runner.os }}-node-
+
+      - name: Install Dependencies
+        run: npm install -D --save autoprefixer postcss-cli
+
+      - name: Configure a family-only build
+        run: |
+          DEFAULT="config/sites/aspose/$PRODUCT/_default/config.toml"
+          STAGING="config/sites/aspose/$PRODUCT/staging/config.toml"
+          page="content/sites/aspose/$PRODUCT/english/_index.md"
+          grep -qE '^layout: *family *$' "$page" || { echo "::error::$page does not use the family layout"; exit 1; }
+          ALL=$(grep '\[languages\.' "$DEFAULT" | sed 's/.*\[languages\.\([a-z-]*\)\].*/\1/' | grep -v '^$')
+          ALL_TOML="[$(echo "$ALL" | awk '{printf "\"%s\",", $1}' | sed 's/,$//')]"
+          OFF_TOML="[$(echo "$ALL" | grep -v '^en$' | awk '{printf "\"%s\",", $1}' | sed 's/,$//')]"
+          { echo "defaultContentLanguageInSubdir = false"; echo ""; cat "$DEFAULT"; } > "${DEFAULT}.tmp" && mv "${DEFAULT}.tmp" "$DEFAULT"
+          { echo "enableGitInfo = false"; echo "defaultContentLanguage = \"en\""; echo "defaultContentLanguageInSubdir = false"
+            echo "disableLanguages = ${OFF_TOML}"; echo "params.allLangCodes = ${ALL_TOML}"
+            echo 'disableKinds = ["page", "section", "taxonomy", "term", "RSS", "sitemap", "404", "robotsTXT"]'
+            echo ""; cat "$STAGING"; } > "${STAGING}.tmp" && mv "${STAGING}.tmp" "$STAGING"
+          # The page head links llms.txt and index.md, so both outputs stay declared (same HTML as a
+          # full build) but their templates are emptied: nothing is generated, and neither is uploaded.
+          : > themes/api-theme/layouts/index.llms.txt
+          mkdir -p layouts && : > layouts/index.md
+
+      - name: Build
+        run: |
+          hugo --configDir "config/sites/aspose/$PRODUCT" --environment staging --minify
+          test -s public/index.html
+          grep -q 'id=.\?fam' public/index.html || { echo "::error::the family layout was not rendered"; exit 1; }
+
+      - name: Upload the family page and its assets
+        run: |
+          PREFIX=$(grep -m1 '^baseURL' "config/sites/aspose/$PRODUCT/_default/config.toml" | sed 's#^baseURL *= *"##; s#".*$##; s#^[a-z]*://[^/]*##; s#^/##; s#/$##')
+          [ -n "$PREFIX" ] || { echo "could not derive the bucket path from baseURL"; exit 1; }
+          echo "bucket path: $PREFIX"
+          upload() {
+            aws s3 "$@" --endpoint-url https://s3-qa.dynabic.com --acl public-read
+          }
+          # Assets first, so the new page never points at a file that is not there yet. Only these
+          # file types are sent, and without --delete: nothing else on the server is touched.
+          INCLUDES=()
+          for ext in css js map png jpg jpeg gif svg webp avif ico woff woff2 ttf eot; do INCLUDES+=(--include "*.$ext"); done
+          upload sync ./public/ "s3://qa-reference-aspose-com/${PREFIX}/" --exclude "*" "${INCLUDES[@]}"
+          upload cp ./public/index.html "s3://qa-reference-aspose-com/${PREFIX}/index.html"
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_S3_QA_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_S3_QA_SECRET_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+
+      - name: Purge the family page from BunnyCDN
+        env:
+          BUNNY_API_KEY: ${{ secrets.BUNNY_API_KEY }}
+        run: |
+          PREFIX=$(grep -m1 '^baseURL' "config/sites/aspose/$PRODUCT/_default/config.toml" | sed 's#^baseURL *= *"##; s#".*$##; s#^[a-z]*://[^/]*##; s#^/##; s#/$##')
+          [ -n "$PREFIX" ] || { echo "could not derive the purge path from baseURL"; exit 1; }
+          for url in "https://reference2.aspose.com/${PREFIX}/" "https://reference2.aspose.com/${PREFIX}/index.html"; do
+            code=$(curl -sS -o purge.out -w '%{http_code}' -G \
+              -H "X-Api-Key: $BUNNY_API_KEY" \
+              --data-urlencode "url=$url" \
+              "https://api.dynabic.com/bn/purge?async=true")
+            cat purge.out; echo
+            case "$code" in 2*) ;; *) echo "BunnyCDN purge failed for $url: HTTP $code"; exit 1 ;; esac
+          done
