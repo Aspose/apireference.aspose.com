@@ -1,0 +1,191 @@
+name: Roll out Builds (BunnyCDN)
+
+# Starts many Bunny builds (staging or production; English, non-English or all languages),
+# keeping at most `max_active` running. It runs on GitHub, so it does not depend on anyone's
+# computer.
+#
+# Resume: a build that already started at or after `since` is skipped. A single job can run
+# for at most 6 hours, so when work remains the job starts itself again (up to `chain` more
+# times) with the same `since`.
+#
+# Run with `dry_run` first to see exactly which builds would start.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Which site to build"
+        type: choice
+        options: [staging, production]
+        required: true
+        default: staging
+      languages:
+        description: "Which languages to build"
+        type: choice
+        options: [english, non-english, all]
+        required: true
+        default: english
+      products:
+        description: "Products to build, space or comma separated (e.g. words cells cad-python-net). Empty = all."
+        required: false
+        default: ""
+      confirm_production:
+        description: "For a production rollout, type: production"
+        required: false
+        default: ""
+      dry_run:
+        description: "List the builds that would start, and start nothing"
+        type: boolean
+        required: false
+        default: false
+      since:
+        description: "UTC time (e.g. 2026-11-23T08:49:03Z). Builds started at or after it are skipped. Empty = now. Set it to resume a stopped rollout."
+        required: false
+        default: ""
+      max_active:
+        description: "Most builds of this environment running at once"
+        required: false
+        default: "10"
+      chain:
+        description: "How many more times this job may start itself if work remains"
+        required: false
+        default: "4"
+
+run-name: "Roll out ${{ inputs.environment }} / ${{ inputs.languages }}${{ inputs.products != '' && format(' / {0}', inputs.products) || '' }}${{ inputs.dry_run && ' (dry run)' || '' }}"
+
+jobs:
+  rollout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ secrets.REPO_TOKEN }}
+      TARGET: ${{ inputs.environment }}
+      LANGS: ${{ inputs.languages }}
+      PRODUCTS: ${{ inputs.products }}
+      CONFIRM: ${{ inputs.confirm_production }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      SINCE_INPUT: ${{ inputs.since }}
+      MAX_ACTIVE: ${{ inputs.max_active }}
+      CHAIN: ${{ inputs.chain }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Select the builds
+        id: select
+        run: |
+          case "$TARGET" in
+            staging) SUFFIX="-stage-bunny.yml"; LABEL="Stage (BunnyCDN)" ;;
+            production) SUFFIX="-production-bunny.yml"; LABEL="Production (BunnyCDN)" ;;
+            *) echo "::error::unknown environment '$TARGET'"; exit 1 ;;
+          esac
+          case "$LANGS" in english|non-english|all) ;; *) echo "::error::unknown languages '$LANGS'"; exit 1 ;; esac
+          if [ "$TARGET" = "production" ] && [ "$DRY_RUN" != "true" ] && [ "$CONFIRM" != "production" ]; then
+            echo "::error::a production rollout needs confirm_production = production"; exit 1
+          fi
+          case "$MAX_ACTIVE$CHAIN" in *[!0-9]*) echo "::error::max_active and chain must be numbers"; exit 1 ;; esac
+
+          WANTED=$(echo "$PRODUCTS" | tr ',' ' ' | xargs)
+          : > "$RUNNER_TEMP/files"
+          FOUND=" "
+          for path in .github/workflows/build-*"$SUFFIX"; do
+            [ -e "$path" ] || continue
+            f=$(basename "$path")
+            rest=${f#build-}; rest=${rest%"$SUFFIX"}   # <product>-<language>
+            lang=${rest##*-}; product=${rest%-*}
+            [ "$product" = "home" ] && continue
+            [ "$LANGS" = "english" ] && [ "$lang" != "english" ] && continue
+            [ "$LANGS" = "non-english" ] && [ "$lang" = "english" ] && continue
+            if [ -n "$WANTED" ]; then
+              case " $WANTED " in *" $product "*) ;; *) continue ;; esac
+            fi
+            echo "$f" >> "$RUNNER_TEMP/files"
+            FOUND="$FOUND$product "
+          done
+
+          # A misspelled product must stop the rollout, not be silently left out.
+          for p in $WANTED; do
+            case "$FOUND" in *" $p "*) ;; *) echo "::error::no $LANGS $TARGET build for product '$p'"; exit 1 ;; esac
+          done
+          COUNT=$(wc -l < "$RUNNER_TEMP/files" | tr -d ' ')
+          [ "$COUNT" -gt 0 ] || { echo "::error::nothing selected"; exit 1; }
+
+          SINCE=${SINCE_INPUT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
+          echo "SINCE=$SINCE" >> "$GITHUB_ENV"
+          echo "LABEL=$LABEL" >> "$GITHUB_ENV"
+          echo "environment=$TARGET languages=$LANGS since=$SINCE max_active=$MAX_ACTIVE chain=$CHAIN"
+          echo "$COUNT builds selected:"; cat "$RUNNER_TEMP/files"
+
+      - name: Dispatch the builds
+        id: dispatch
+        if: ${{ !inputs.dry_run }}
+        run: |
+          REPO="$GITHUB_REPOSITORY"
+          active() {
+            gh run list --repo "$REPO" --limit 100 --json status,name \
+              --jq "[.[]|select(.status!=\"completed\" and (.name|contains(\"$LABEL\")))]|length" 2>/dev/null
+          }
+          last_start() {
+            gh run list --repo "$REPO" --workflow "$1" --limit 1 --json createdAt --jq '.[0].createdAt // ""' 2>/dev/null
+          }
+          # Stop dispatching after 5h20m so the next job can take over before the 6h limit.
+          T0=$(date +%s)
+          out_of_time() { [ $(( $(date +%s) - T0 )) -gt 19200 ]; }
+
+          started=0; skipped=0; remaining=0
+          for f in $(cat "$RUNNER_TEMP/files"); do
+            last=$(last_start "$f")
+            if [ -n "$last" ] && [[ "$last" > "$SINCE" || "$last" == "$SINCE" ]]; then skipped=$((skipped+1)); continue; fi
+            # wait for a free slot
+            while ! out_of_time; do
+              n=$(active)
+              case "$n" in ''|*[!0-9]*) sleep 60; continue;; esac
+              [ "$n" -lt "$MAX_ACTIVE" ] && break
+              sleep 45
+            done
+            if out_of_time; then remaining=$((remaining+1)); continue; fi
+            ok=0
+            for t in 1 2 3; do
+              if gh workflow run "$f" --repo "$REPO" --ref "$GITHUB_REF_NAME"; then ok=1; break; fi
+              sleep 20
+            done
+            if [ "$ok" = "1" ]; then started=$((started+1)); echo "dispatched $f"; else remaining=$((remaining+1)); echo "FAILED to dispatch $f"; fi
+            sleep 4
+          done
+          echo "started=$started skipped=$skipped not_started=$remaining"
+
+          if [ "$remaining" -gt 0 ]; then
+            if [ "$CHAIN" -gt 0 ]; then
+              echo "work remains, starting the next job"
+              gh workflow run rollout-builds-bunny.yml --repo "$REPO" --ref "$GITHUB_REF_NAME" \
+                -f environment="$TARGET" -f languages="$LANGS" -f products="$PRODUCTS" \
+                -f confirm_production="$CONFIRM" -f since="$SINCE" \
+                -f max_active="$MAX_ACTIVE" -f chain="$((CHAIN-1))"
+              echo "chained=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::$remaining builds were not started and the chain limit is used up. Re-run with since=$SINCE"
+              exit 1
+            fi
+          fi
+
+      # Skipped after chaining: the next job keeps builds running, and it reports at the end.
+      - name: Wait for the running builds and list failures
+        if: ${{ !inputs.dry_run && steps.dispatch.outputs.chained != 'true' }}
+        run: |
+          REPO="$GITHUB_REPOSITORY"
+          while :; do
+            n=$(gh run list --repo "$REPO" --limit 100 --json status,name \
+              --jq "[.[]|select(.status!=\"completed\" and (.name|contains(\"$LABEL\")))]|length" 2>/dev/null)
+            [ "$n" = "0" ] && break
+            sleep 60
+          done
+          failed=0
+          for f in $(cat "$RUNNER_TEMP/files"); do
+            line=$(gh run list --repo "$REPO" --workflow "$f" --limit 1 --json conclusion,createdAt,url \
+              --jq ".[]|select(.createdAt>=\"$SINCE\" and .conclusion!=\"success\")|\"\(.conclusion) \(.url)\"" 2>/dev/null)
+            if [ -n "$line" ]; then echo "$f: $line"; failed=$((failed+1)); fi
+          done
+          echo "builds since $SINCE that did not succeed: $failed"
+          [ "$failed" = "0" ]
