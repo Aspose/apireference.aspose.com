@@ -135,7 +135,7 @@ jobs:
           DEFAULT="config/sites/aspose/$PRODUCT/_default/config.toml"
           STAGING="config/sites/aspose/$PRODUCT/staging/config.toml"
           cp "$DEFAULT" default.orig; cp "$STAGING" staging.orig
-          ALL=$(grep '\[languages\.' default.orig | sed 's/.*\[languages\.\([a-z-]*\)\].*/\1/' | grep -v '^$')
+          ALL=$(sed -n 's/^[[:space:]]*\[languages\.\([a-z-]*\)\][[:space:]]*$/\1/p' default.orig)
           ALL_TOML="[$(echo "$ALL" | awk '{printf "\"%s\",", $1}' | sed 's/,$//')]"
           folder() {
             awk -v header="[languages.$1]" 'index($0, header) {on=1; next} on && /^[[:space:]]*\[/ {exit} on && /contentDir/ {print; exit}' default.orig \
