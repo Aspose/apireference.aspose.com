@@ -8,7 +8,9 @@ name: Family Pages Only (staging)
 # Use it after a change to the family layout, family data or family _index.md. A change that also
 # affects platform pages still needs the product's full build.
 #
-# English only. Product names are the ones in build-<product>-english-stage-bunny.yml.
+# Product names are the ones in build-<product>-english-stage-bunny.yml. Languages are built one at a
+# time together with English, as the per-language full builds do, and only that language's page is
+# uploaded. A translated family _index.md must use the family layout too.
 
 on:
   workflow_dispatch:
@@ -17,12 +19,16 @@ on:
         description: "Products, space or comma separated (e.g. words cells pdf). Empty = every product that has a family page."
         required: false
         default: ""
+      languages:
+        description: "Languages: codes or folder names, space or comma separated (e.g. english de arabic), or all"
+        required: false
+        default: english
       theme_ref:
         description: "api-theme branch"
         required: false
         default: beta
 
-run-name: "Family pages (staging)${{ inputs.products != '' && format(' / {0}', inputs.products) || '' }}"
+run-name: "Family pages (staging) / ${{ inputs.languages }}${{ inputs.products != '' && format(' / {0}', inputs.products) || '' }}"
 
 jobs:
   select:
@@ -78,6 +84,7 @@ jobs:
     name: ${{ matrix.product }}
     env:
       PRODUCT: ${{ matrix.product }}
+      LANGUAGES: ${{ inputs.languages }}
     steps:
       - name: Checkout Hugo site
         uses: actions/checkout@v4
@@ -93,7 +100,7 @@ jobs:
           fetch-depth: 1
           path: themes/api-theme
 
-      - name: Checkout product content (family page and static files)
+      - name: Checkout product content (family pages and static files)
         uses: actions/checkout@v4
         with:
           repository: ${{ matrix.repo }}
@@ -102,8 +109,8 @@ jobs:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /english/*
-            !/english/*/
+            /*/*
+            !/*/*/
             /static/
           path: content/sites/aspose/${{ matrix.product }}
 
@@ -123,30 +130,59 @@ jobs:
       - name: Install Dependencies
         run: npm install -D --save autoprefixer postcss-cli
 
-      - name: Configure a family-only build
+      - name: Build the family page of each language
         run: |
           DEFAULT="config/sites/aspose/$PRODUCT/_default/config.toml"
           STAGING="config/sites/aspose/$PRODUCT/staging/config.toml"
-          page="content/sites/aspose/$PRODUCT/english/_index.md"
-          grep -qE '^layout: *family *$' "$page" || { echo "::error::$page does not use the family layout"; exit 1; }
-          ALL=$(grep '\[languages\.' "$DEFAULT" | sed 's/.*\[languages\.\([a-z-]*\)\].*/\1/' | grep -v '^$')
+          cp "$DEFAULT" default.orig; cp "$STAGING" staging.orig
+          ALL=$(grep '\[languages\.' default.orig | sed 's/.*\[languages\.\([a-z-]*\)\].*/\1/' | grep -v '^$')
           ALL_TOML="[$(echo "$ALL" | awk '{printf "\"%s\",", $1}' | sed 's/,$//')]"
-          OFF_TOML="[$(echo "$ALL" | grep -v '^en$' | awk '{printf "\"%s\",", $1}' | sed 's/,$//')]"
-          { echo "defaultContentLanguageInSubdir = false"; echo ""; cat "$DEFAULT"; } > "${DEFAULT}.tmp" && mv "${DEFAULT}.tmp" "$DEFAULT"
-          { echo "enableGitInfo = false"; echo "defaultContentLanguage = \"en\""; echo "defaultContentLanguageInSubdir = false"
-            echo "disableLanguages = ${OFF_TOML}"; echo "params.allLangCodes = ${ALL_TOML}"
-            echo 'disableKinds = ["page", "section", "taxonomy", "term", "RSS", "sitemap", "404", "robotsTXT"]'
-            echo ""; cat "$STAGING"; } > "${STAGING}.tmp" && mv "${STAGING}.tmp" "$STAGING"
+          folder() {
+            awk -v header="[languages.$1]" 'index($0, header) {on=1; next} on && /^[[:space:]]*\[/ {exit} on && /contentDir/ {print; exit}' default.orig \
+              | sed "s/.*=[[:space:]]*[\"']//; s/[\"'].*//; s#/\$##; s#.*/##"
+          }
+          # codes of the requested languages
+          CODES=()
+          if [ "$LANGUAGES" = "all" ]; then
+            CODES=($ALL)
+          else
+            for want in $(echo "$LANGUAGES" | tr ',' ' '); do
+              found=""
+              for code in $ALL; do
+                if [ "$want" = "$code" ] || [ "$want" = "$(folder "$code")" ]; then found=$code; fi
+              done
+              [ -n "$found" ] || { echo "::notice::$PRODUCT has no language '$want'"; continue; }
+              CODES+=("$found")
+            done
+          fi
+          if [ ${#CODES[@]} -eq 0 ]; then echo "::notice::nothing to build for $PRODUCT"; fi
           # The page head links llms.txt and index.md, so both outputs stay declared (same HTML as a
           # full build) but their templates are emptied: nothing is generated, and neither is uploaded.
           : > themes/api-theme/layouts/index.llms.txt
-          mkdir -p layouts && : > layouts/index.md
-
-      - name: Build
-        run: |
-          hugo --configDir "config/sites/aspose/$PRODUCT" --environment staging --minify
-          test -s public/index.html
-          grep -q 'id=.\?fam' public/index.html || { echo "::error::the family layout was not rendered"; exit 1; }
+          mkdir -p layouts out && : > layouts/index.md
+          : > built.txt
+          for code in "${CODES[@]}"; do
+            dir=$(folder "$code")
+            page="content/sites/aspose/$PRODUCT/$dir/_index.md"
+            grep -qE '^layout: *family *' "$page" || { echo "::error::$page does not use the family layout"; exit 1; }
+            OFF_TOML="[$(echo "$ALL" | grep -v '^en$' | grep -vx "$code" | awk '{printf "\"%s\",", $1}' | sed 's/,$//')]"
+            { echo "defaultContentLanguageInSubdir = false"; echo ""; cat default.orig; } > "$DEFAULT"
+            { echo "enableGitInfo = false"; echo "defaultContentLanguage = \"en\""; echo "defaultContentLanguageInSubdir = false"
+              echo "disableLanguages = ${OFF_TOML}"; echo "params.allLangCodes = ${ALL_TOML}"
+              echo 'disableKinds = ["page", "section", "taxonomy", "term", "RSS", "sitemap", "404", "robotsTXT"]'
+              echo ""; cat staging.orig; } > "$STAGING"
+            rm -rf public
+            hugo --configDir "config/sites/aspose/$PRODUCT" --environment staging --minify
+            if [ "$code" = "en" ]; then rel="index.html"; else rel="$code/index.html"; fi
+            test -s "public/$rel"
+            grep -q 'id=.\?fam' "public/$rel" || { echo "::error::the family layout was not rendered for $dir"; exit 1; }
+            # keep this language's page and all asset files for the upload
+            (cd public && find . -type f -regextype posix-extended -regex '.*\.(css|js|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|eot)' -exec cp --parents {} ../out/ \;)
+            # the search suggestion indexes of the family page
+            if [ -d public/family-search ]; then cp -r public/family-search out/; fi
+            mkdir -p "out/$(dirname "$rel")"; cp "public/$rel" "out/$rel"
+            echo "$rel" >> built.txt
+          done
 
       - name: Upload the family page and its assets
         run: |
@@ -160,8 +196,11 @@ jobs:
           # file types are sent, and without --delete: nothing else on the server is touched.
           INCLUDES=()
           for ext in css js map png jpg jpeg gif svg webp avif ico woff woff2 ttf eot; do INCLUDES+=(--include "*.$ext"); done
-          upload sync ./public/ "s3://qa-reference-aspose-com/${PREFIX}/" --exclude "*" "${INCLUDES[@]}"
-          upload cp ./public/index.html "s3://qa-reference-aspose-com/${PREFIX}/index.html"
+          INCLUDES+=(--include "family-search/*.json")
+          upload sync ./out/ "s3://qa-reference-aspose-com/${PREFIX}/" --exclude "*" "${INCLUDES[@]}"
+          while read -r rel; do
+            upload cp "./out/$rel" "s3://qa-reference-aspose-com/${PREFIX}/$rel"
+          done < built.txt
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_S3_QA_ACCESS_KEY }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_S3_QA_SECRET_KEY }}
@@ -173,7 +212,11 @@ jobs:
         run: |
           PREFIX=$(grep -m1 '^baseURL' "config/sites/aspose/$PRODUCT/_default/config.toml" | sed 's#^baseURL *= *"##; s#".*$##; s#^[a-z]*://[^/]*##; s#^/##; s#/$##')
           [ -n "$PREFIX" ] || { echo "could not derive the purge path from baseURL"; exit 1; }
-          for url in "https://reference2.aspose.com/${PREFIX}/" "https://reference2.aspose.com/${PREFIX}/index.html"; do
+          URLS=()
+          while read -r rel; do
+            URLS+=("https://reference2.aspose.com/${PREFIX}/${rel%index.html}" "https://reference2.aspose.com/${PREFIX}/${rel}")
+          done < built.txt
+          for url in "${URLS[@]}"; do
             code=$(curl -sS -o purge.out -w '%{http_code}' -G \
               -H "X-Api-Key: $BUNNY_API_KEY" \
               --data-urlencode "url=$url" \
