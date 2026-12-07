@@ -1,0 +1,157 @@
+name: Slides Family Page Only (staging)
+
+# Rebuilds just the Aspose.Slides family landing page (reference2.aspose.com/slides/ and its translations)
+# from the staging branch of aspose-slides/Aspose.Slides-API-References, with no sitemap or llms.txt
+# content generated. Only the page and its assets are uploaded and nothing is ever deleted, unlike
+# that repository's own family workflow, which syncs the whole /slides/ prefix with --delete.
+#
+# Slides keeps its languages per platform: the home page exists in the languages declared in
+# config/home, and a translated page links to a platform's translation only if its front matter
+# lists that platform in family_translated.
+
+on:
+  workflow_dispatch:
+    inputs:
+      languages:
+        description: "Languages: codes or folder names, space or comma separated (e.g. english de russian), or all"
+        required: false
+        default: all
+      theme_ref:
+        description: "api-theme branch"
+        required: false
+        default: beta
+      slides_ref:
+        description: "Branch of Aspose.Slides-API-References"
+        required: false
+        default: staging
+
+run-name: "Slides family page (staging) / ${{ inputs.languages }}"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      LANGUAGES: ${{ inputs.languages }}
+    steps:
+      - name: Checkout the Slides site
+        uses: actions/checkout@v4
+        with:
+          repository: aspose-slides/Aspose.Slides-API-References
+          token: ${{ secrets.REPO_TOKEN }}
+          ref: ${{ inputs.slides_ref }}
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /config/
+            /layouts/
+            /archetypes/
+            /package.json
+            /content/home/
+            /content/static/
+
+      - name: Checkout theme
+        uses: actions/checkout@v4
+        with:
+          repository: Aspose/api-theme
+          token: ${{ secrets.REPO_TOKEN }}
+          ref: ${{ inputs.theme_ref }}
+          fetch-depth: 1
+          path: themes/api-theme
+
+      - name: Setup Hugo
+        uses: peaceiris/actions-hugo@v3
+        with:
+          hugo-version: '0.119.0'
+          extended: true
+
+      - name: Install Dependencies
+        run: npm install -D --save autoprefixer postcss-cli
+
+      - name: Build the family page of each language
+        run: |
+          DEFAULT="config/home/_default/config.toml"
+          STAGING="config/home/staging/config.toml"
+          cp "$DEFAULT" default.orig; cp "$STAGING" staging.orig
+          ALL=$(sed -n 's/^[[:space:]]*\[languages\.\([a-z-]*\)\][[:space:]]*$/\1/p' default.orig)
+          ALL_TOML="[$(echo "$ALL" | awk '{printf "\"%s\",", $1}' | sed 's/,$//')]"
+          folder() {
+            awk -v header="[languages.$1]" 'index($0, header) {on=1; next} on && /^[[:space:]]*\[/ {exit} on && /contentDir/ {print; exit}' default.orig \
+              | sed "s/.*=[[:space:]]*[\"']//; s/[\"'].*//; s#/\$##; s#.*/##"
+          }
+          CODES=()
+          if [ "$LANGUAGES" = "all" ]; then
+            CODES=($ALL)
+          else
+            for want in $(echo "$LANGUAGES" | tr ',' ' '); do
+              found=""
+              for code in $ALL; do
+                if [ "$want" = "$code" ] || [ "$want" = "$(folder "$code")" ]; then found=$code; fi
+              done
+              [ -n "$found" ] || { echo "::notice::Slides has no language '$want'"; continue; }
+              CODES+=("$found")
+            done
+          fi
+          [ ${#CODES[@]} -gt 0 ] || { echo "::error::nothing to build"; exit 1; }
+          # The page head links llms.txt and index.md, so both outputs stay declared (same HTML as a
+          # full build) but their templates are emptied: nothing is generated, and neither is uploaded.
+          : > themes/api-theme/layouts/index.llms.txt
+          mkdir -p layouts out && : > layouts/index.md
+          : > built.txt
+          for code in "${CODES[@]}"; do
+            dir=$(folder "$code")
+            page="content/home/$dir/_index.md"
+            grep -qE '^layout: *family *' "$page" || { echo "::error::$page does not use the family layout"; exit 1; }
+            OFF_TOML="[$(echo "$ALL" | grep -v '^en$' | grep -vx "$code" | awk '{printf "\"%s\",", $1}' | sed 's/,$//')]"
+            { echo "defaultContentLanguageInSubdir = false"; echo ""; cat default.orig; } > "$DEFAULT"
+            { echo "enableGitInfo = false"; echo "defaultContentLanguage = \"en\""; echo "defaultContentLanguageInSubdir = false"
+              echo "disableLanguages = ${OFF_TOML}"; echo "params.allLangCodes = ${ALL_TOML}"
+              echo 'disableKinds = ["page", "section", "taxonomy", "term", "RSS", "sitemap", "404", "robotsTXT"]'
+              echo ""; cat staging.orig; } > "$STAGING"
+            rm -rf public
+            hugo --configDir config/home --environment staging --minify
+            if [ "$code" = "en" ]; then rel="index.html"; else rel="$code/index.html"; fi
+            test -s "public/$rel"
+            grep -q 'id=.\?fam' "public/$rel" || { echo "::error::the family layout was not rendered for $dir"; exit 1; }
+            (cd public && find . -type f -regextype posix-extended -regex '.*\.(css|js|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|eot)' -exec cp --parents {} ../out/ \;)
+            if [ -d public/family-search ]; then cp -r public/family-search out/; fi
+            mkdir -p "out/$(dirname "$rel")"; cp "public/$rel" "out/$rel"
+            echo "$rel" >> built.txt
+          done
+
+      - name: Upload the family page and its assets
+        run: |
+          PREFIX=$(grep -m1 '^baseURL' config/home/_default/config.toml | sed 's#^baseURL *= *"##; s#".*$##; s#^[a-z]*://[^/]*##; s#^/##; s#/$##')
+          [ -n "$PREFIX" ] || { echo "could not derive the bucket path from baseURL"; exit 1; }
+          echo "bucket path: $PREFIX"
+          upload() {
+            aws s3 "$@" --endpoint-url https://s3-qa.dynabic.com --acl public-read
+          }
+          # Assets first, so the new page never points at a file that is not there yet. Only these
+          # file types are sent, and without --delete: nothing else on the server is touched.
+          INCLUDES=()
+          for ext in css js map png jpg jpeg gif svg webp avif ico woff woff2 ttf eot; do INCLUDES+=(--include "*.$ext"); done
+          INCLUDES+=(--include "family-search/*.json")
+          upload sync ./out/ "s3://qa-reference-aspose-com/${PREFIX}/" --exclude "*" "${INCLUDES[@]}"
+          while read -r rel; do
+            upload cp "./out/$rel" "s3://qa-reference-aspose-com/${PREFIX}/$rel"
+          done < built.txt
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CEPH_S3_QA_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CEPH_S3_QA_SECRET_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+
+      - name: Purge the family page from BunnyCDN
+        env:
+          BUNNY_API_KEY: ${{ secrets.BUNNY_API_KEY }}
+        run: |
+          PREFIX=$(grep -m1 '^baseURL' config/home/_default/config.toml | sed 's#^baseURL *= *"##; s#".*$##; s#^[a-z]*://[^/]*##; s#^/##; s#/$##')
+          [ -n "$PREFIX" ] || { echo "could not derive the purge path from baseURL"; exit 1; }
+          while read -r rel; do
+            for url in "https://reference2.aspose.com/${PREFIX}/${rel%index.html}" "https://reference2.aspose.com/${PREFIX}/${rel}"; do
+              code=$(curl -sS -o purge.out -w '%{http_code}' -G -H "X-Api-Key: $BUNNY_API_KEY" --data-urlencode "url=$url" "https://api.dynabic.com/bn/purge?async=true")
+              cat purge.out; echo
+              case "$code" in 2*) ;; *) echo "BunnyCDN purge failed for $url: HTTP $code"; exit 1 ;; esac
+            done
+          done < built.txt
