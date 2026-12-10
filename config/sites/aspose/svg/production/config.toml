@@ -11,3 +11,7 @@ URL = "s3://reference.aspose.com/?prefix=svg/&region=us-west-2"
 # Publish /llms.txt (api-theme llms output).
 [outputs]
   home = ["html", "markdown", "llms"]
+
+# One llms-full.txt per namespace, linked from llms.txt (api-theme). Over 1 MB: namespace page only.
+[params.llmsFull]
+  enabled = true
