@@ -46,11 +46,13 @@ jobs:
           path: themes/api-theme
 
       - name: Checkout product content
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.product_repo }}
           token: ${{ secrets.REPO_TOKEN }}
-          fetch-depth: 1
+          # Full history (without file contents) for the pages' <lastmod> dates.
+          fetch-depth: 0
+          filter: blob:none
           path: content/sites/aspose/${{ inputs.product_name }}
 
       - name: Setup Hugo
@@ -78,6 +80,9 @@ jobs:
           DISABLE_LANGS_TOML="[$(echo "$DISABLE_LANGS" | tr -d '[]"' | tr ',' '\n' | sed 's/^[[:space:]]*//' | grep -v '^en$' | grep -v '^$' | awk '{printf "\"%s\",", $1}' | sed 's/,$//')]"
           { echo "defaultContentLanguageInSubdir = false"; echo ""; cat "$DEFAULT"; } > "${DEFAULT}.tmp" && mv "${DEFAULT}.tmp" "$DEFAULT"
           { echo "enableGitInfo = false"; echo "defaultContentLanguage = \"en\""; echo "defaultContentLanguageInSubdir = false"; echo "disableLanguages = ${DISABLE_LANGS_TOML}"; echo "params.allLangCodes = ${ALL_LANGS_TOML}"; echo ""; cat "$STAGING"; } > "${STAGING}.tmp" && mv "${STAGING}.tmp" "$STAGING"
+
+      - name: Date pages from the content history
+        run: python3 scripts/set_lastmod_from_git.py content/sites/aspose/${{ inputs.product_name }}
 
       - name: Build
         run: hugo --configDir config/sites/aspose/${{ inputs.product_name }} --environment staging --minify
