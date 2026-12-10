@@ -5,6 +5,10 @@ params.referenceAssistantEnabled = false
 params.referenceAssistantPlatforms.net = false
 params.referenceAssistantPrefetchFollowUps = 1
 
+# Staging trial: one llms-full.txt per namespace (api-theme beta). depth 1 = namespace and its types.
+params.llmsFull.enabled = true
+params.llmsFull.depth = 1
+
 baseURL = "https://reference2.aspose.com/words"
 
 [[deployment.targets]]
