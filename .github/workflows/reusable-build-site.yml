@@ -1,0 +1,119 @@
+name: Build Site (reusable)
+
+# Builds one product's site for one environment and uploads it as the artifact
+# `site-<product_name>` (a tar of the Hugo output). Publishing it is
+# reusable-deploy-site.yml. Called by reusable-build-stage-bunny.yml and
+# reusable-build-production-bunny.yml; the environment is the only difference
+# between them: production builds the product's `production` branch and the
+# `production` site config, staging builds its default branch and the `staging`
+# config.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "'staging' or 'production'"
+        required: true
+        type: string
+      product_repo:
+        required: true
+        type: string
+      product_name:
+        required: true
+        type: string
+      disable_languages:
+        required: true
+        type: string
+      theme_ref:
+        required: false
+        type: string
+        default: main
+    secrets:
+      REPO_TOKEN:
+        required: true
+    outputs:
+      prefix:
+        description: "Bucket path of the site, from its baseURL"
+        value: ${{ jobs.build.outputs.prefix }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      prefix: ${{ steps.prefix.outputs.value }}
+
+    steps:
+      # The site (config, layouts, data, scripts) lives in a private repository;
+      # this public repository holds only the workflows.
+      - name: Checkout Hugo site
+        uses: actions/checkout@v2
+        with:
+          repository: Aspose/apireference-site
+          ref: ${{ inputs.environment == 'production' && 'production' || 'main' }}
+          token: ${{ secrets.REPO_TOKEN }}
+          fetch-depth: 1
+
+      - name: Checkout theme
+        uses: actions/checkout@v2
+        with:
+          repository: Aspose/api-theme
+          token: ${{ secrets.REPO_TOKEN }}
+          ref: ${{ inputs.theme_ref }}
+          fetch-depth: 1
+          path: themes/api-theme
+
+      - name: Checkout product content
+        uses: actions/checkout@v2
+        with:
+          repository: ${{ inputs.product_repo }}
+          ref: ${{ inputs.environment == 'production' && 'production' || '' }}
+          token: ${{ secrets.REPO_TOKEN }}
+          fetch-depth: 1
+          path: content/sites/aspose/${{ inputs.product_name }}
+
+      - name: Setup Hugo
+        uses: peaceiris/actions-hugo@v3
+        with:
+          hugo-version: '0.119.0'
+          extended: true
+
+      - name: Cache node modules
+        uses: actions/cache@v3
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-${{ hashFiles('package.json') }}
+          restore-keys: ${{ runner.os }}-node-
+
+      - name: Install Dependencies
+        run: npm install -D --save autoprefixer postcss-cli
+
+      - name: Configure language
+        run: |
+          DEFAULT="config/sites/aspose/${{ inputs.product_name }}/_default/config.toml"
+          SITE_CONFIG="config/sites/aspose/${{ inputs.product_name }}/${{ inputs.environment }}/config.toml"
+          DISABLE_LANGS='${{ inputs.disable_languages }}'
+          ALL_LANGS_TOML="[$(grep '\[languages\.' "$DEFAULT" | sed 's/.*\[languages\.\([a-z-]*\)\].*/\1/' | grep -v '^$' | awk '{printf "\"%s\",", $1}' | sed 's/,$//')]"
+          DISABLE_LANGS_TOML="[$(echo "$DISABLE_LANGS" | tr -d '[]"' | tr ',' '\n' | sed 's/^[[:space:]]*//' | grep -v '^en$' | grep -v '^$' | awk '{printf "\"%s\",", $1}' | sed 's/,$//')]"
+          { echo "defaultContentLanguageInSubdir = false"; echo ""; cat "$DEFAULT"; } > "${DEFAULT}.tmp" && mv "${DEFAULT}.tmp" "$DEFAULT"
+          { echo "enableGitInfo = false"; echo "defaultContentLanguage = \"en\""; echo "defaultContentLanguageInSubdir = false"; echo "disableLanguages = ${DISABLE_LANGS_TOML}"; echo "params.allLangCodes = ${ALL_LANGS_TOML}"; echo ""; cat "$SITE_CONFIG"; } > "${SITE_CONFIG}.tmp" && mv "${SITE_CONFIG}.tmp" "$SITE_CONFIG"
+
+      - name: Build
+        run: hugo --configDir config/sites/aspose/${{ inputs.product_name }} --environment ${{ inputs.environment }} --minify
+
+      - name: Find bucket path
+        id: prefix
+        run: |
+          PREFIX=$(grep -m1 '^baseURL' "config/sites/aspose/${{ inputs.product_name }}/_default/config.toml" | sed 's#^baseURL *= *"##; s#".*$##; s#^[a-z]*://[^/]*##; s#^/##; s#/$##')
+          [ -n "$PREFIX" ] || { echo "could not derive the bucket path from baseURL"; exit 1; }
+          echo "value=$PREFIX" >> "$GITHUB_OUTPUT"
+
+      - name: Pack site
+        run: tar -cf site.tar -C public .
+
+      - name: Upload site
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-${{ inputs.product_name }}
+          path: site.tar
+          retention-days: 1
+          compression-level: 0

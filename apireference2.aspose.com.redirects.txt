@@ -1,0 +1,1 @@
+rewrite (.*) https://reference2.aspose.com/$1 permanent;
