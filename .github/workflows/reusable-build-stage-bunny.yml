@@ -1,0 +1,52 @@
+name: Reusable Stage Build (BunnyCDN)
+
+# Build and publish one product's staging site. The work is in
+# reusable-build-site.yml and reusable-deploy-site.yml; this file only fixes the
+# environment, so the per-product workflows that call it stay unchanged.
+
+on:
+  workflow_call:
+    inputs:
+      product_repo:
+        required: true
+        type: string
+      product_name:
+        required: true
+        type: string
+      disable_languages:
+        required: true
+        type: string
+      theme_ref:
+        required: false
+        type: string
+        default: main
+    secrets:
+      REPO_TOKEN:
+        required: true
+      CEPH_S3_QA_ACCESS_KEY:
+        required: true
+      CEPH_S3_QA_SECRET_KEY:
+        required: true
+      BUNNY_API_KEY:
+        required: true
+
+jobs:
+  build:
+    uses: ./.github/workflows/reusable-build-site.yml
+    with:
+      environment: staging
+      product_repo: ${{ inputs.product_repo }}
+      product_name: ${{ inputs.product_name }}
+      disable_languages: ${{ inputs.disable_languages }}
+      theme_ref: ${{ inputs.theme_ref }}
+    secrets: inherit
+
+  deploy:
+    needs: build
+    uses: ./.github/workflows/reusable-deploy-site.yml
+    with:
+      environment: staging
+      product_name: ${{ inputs.product_name }}
+      disable_languages: ${{ inputs.disable_languages }}
+      prefix: ${{ needs.build.outputs.prefix }}
+    secrets: inherit
